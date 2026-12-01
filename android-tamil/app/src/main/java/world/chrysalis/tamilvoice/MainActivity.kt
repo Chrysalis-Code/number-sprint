@@ -52,6 +52,7 @@ class MainActivity : Activity() {
     private lateinit var heard: TextView
     private lateinit var speakBtn: Button
     private lateinit var listenBtn: Button
+    private lateinit var retryBtn: Button
 
     @Volatile private var recording = false
     @Volatile private var track: AudioTrack? = null
@@ -59,13 +60,34 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         buildUi()
+        prepare()
+    }
+
+    private val models by lazy { ModelDownloader(File(filesDir, "models")) }
+
+    /** Downloads the models the first time (about 200 MB), then loads them. */
+    private fun prepare() {
+        retryBtn.visibility = View.GONE
         setBusy(true, "மாதிரிகள் ஏற்றப்படுகின்றன… (Loading models…)")
         thread(name = "load-models") {
             try {
+                if (!models.isReady()) {
+                    models.download { pct ->
+                        ui.post {
+                            status.text = "முதல் முறை மட்டும்: தமிழ் குரல் பதிவிறக்கம் $pct% " +
+                                "(First time only: downloading the Tamil voice, about 200 MB. Wi-Fi is best.)"
+                        }
+                    }
+                    ui.post { status.text = "மாதிரிகள் ஏற்றப்படுகின்றன… (Loading models…)" }
+                }
                 loadModels()
                 ui.post { setBusy(false, "தயார்! (Ready)") }
             } catch (t: Throwable) {
-                ui.post { status.text = "Error loading models: ${t.message}" }
+                ui.post {
+                    status.text = "பதிவிறக்கம் நின்றது. இணையத்தைச் சரிபார்த்து மீண்டும் முயலுங்கள்.\n" +
+                        "(Download stopped: ${t.message}. Check the internet and tap Try again; it continues where it stopped.)"
+                    retryBtn.visibility = View.VISIBLE
+                }
             }
         }
     }
@@ -102,6 +124,10 @@ class MainActivity : Activity() {
             textSize = 16f; gravity = Gravity.CENTER; setTextColor(Color.parseColor("#6B5B45"))
         }
         col.addView(status)
+        retryBtn = roundButton("↻  மீண்டும் முயல்  (Try again)", Color.parseColor("#EF6C00"))
+        retryBtn.visibility = View.GONE
+        retryBtn.setOnClickListener { prepare() }
+        col.addView(retryBtn)
         gap(20)
 
         // Speak
@@ -165,12 +191,11 @@ class MainActivity : Activity() {
         val espeakDir = copyAssetDir("tts/espeak-ng-data")
 
         tts = OfflineTts(
-            assetManager = assets,
             config = OfflineTtsConfig(
                 model = OfflineTtsModelConfig(
                     vits = OfflineTtsVitsModelConfig(
-                        model = "tts/ta_IN-HemaLatha-medium.onnx",
-                        tokens = "tts/tokens.txt",
+                        model = models.ttsModel.absolutePath,
+                        tokens = models.ttsTokens.absolutePath,
                         dataDir = espeakDir.absolutePath,
                     ),
                     numThreads = 2,
@@ -180,12 +205,11 @@ class MainActivity : Activity() {
         )
 
         asr = OfflineRecognizer(
-            assetManager = assets,
             config = OfflineRecognizerConfig(
                 featConfig = FeatureConfig(sampleRate = 16000, featureDim = 80),
                 modelConfig = OfflineModelConfig(
-                    nemo = OfflineNemoEncDecCtcModelConfig(model = "asr/model.int8.onnx"),
-                    tokens = "asr/tokens.txt",
+                    nemo = OfflineNemoEncDecCtcModelConfig(model = models.asrModel.absolutePath),
+                    tokens = models.asrTokens.absolutePath,
                     numThreads = 2,
                     provider = "cpu",
                 ),
