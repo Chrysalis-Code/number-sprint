@@ -1,45 +1,48 @@
-# Tamil Voice (தமிழ் குரல்): offline Tamil speech for Android
+# Tamil Voice (தமிழ் குரல்): Tamil speak and listen for Android
 
-A simple Android app that **speaks** and **listens** in Tamil, fully offline, using [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx).
+A simple Android app that **speaks** and **listens** in Tamil.
 
-- **🔊 பேசு (Speak)**: type or paste Tamil text and the app reads it aloud.
-- **🎤 கேள் (Listen)**: tap, speak Tamil, then tap **Stop**. The app writes down what you said.
+- **🔊 பேசு (Speak)**: type or paste Tamil text and the phone reads it aloud with Google's Tamil voice.
+- **🗣 குரல் (Voice)**: switch between the Tamil voices on the phone (male and female; offline and online).
+- **🎤 கேள் (Listen)**: tap, speak Tamil, then tap **Stop**. The app writes down what you said, fully offline, with [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx).
 - **🔁 திரும்பச் சொல் (Say it back)**: reads the recognised words aloud.
 
-The first launch downloads the Tamil models (about 200 MB). After that no internet, account or API key is needed.
+## Voices and models
 
-## Models
-
-| Job | Model | Size | Licence |
-|---|---|---|---|
-| Listen (speech to text) | [AI4Bharat IndicConformer Tamil](https://huggingface.co/ai4bharat/indicconformer_stt_ta_hybrid_ctc_rnnt_large), NeMo CTC, int8 ([sherpa-onnx export](https://huggingface.co/csndhanasekar/sherpa-onnx-indicconformer-ta-int8)) | 137 MB | MIT |
-| Speak (text to speech) | [Piper ta_IN HemaLatha (medium)](https://huggingface.co/Jeyaram-K/piper-tamil-voices), prepared for sherpa-onnx on the phone (`ModelDownloader.kt`) | 64 MB | see the model page |
-| Engine | sherpa-onnx 1.12.21 Android AAR | ~25 MB per ABI | Apache-2.0 |
+| Job | What | Where it runs |
+|---|---|---|
+| Speak | Google's Tamil voices (Android text-to-speech, "Speech Recognition & Synthesis by Google") | On the phone, offline once the Tamil voice is downloaded. Voices marked "online" need internet. |
+| Listen | [AI4Bharat IndicConformer Tamil](https://huggingface.co/ai4bharat/indicconformer_stt_ta_hybrid_ctc_rnnt_large), NeMo CTC int8 ([sherpa-onnx export](https://huggingface.co/csndhanasekar/sherpa-onnx-indicconformer-ta-int8)), MIT, 137 MB | On the phone, offline |
+| Engine | sherpa-onnx 1.12.21 Android AAR, Apache-2.0 | |
 
 The recogniser makes about 1 mistake in 6 letters on everyday Tamil speech (FLEURS test: 16.7% character error rate, 33.5% word error rate). A clear voice in a quiet room works best.
 
+Version 1.0–1.1 used an offline Piper voice (ta_IN HemaLatha) through sherpa-onnx. It sounded robotic, so 1.2 uses the phone's Google Tamil voice instead and deletes the old voice files.
+
 ## Install
 
-The APK is about 19 MB. The first time it opens, it downloads the two models (about 200 MB, once; Wi-Fi is best), and resumes if the connection drops. After that it works offline. It runs on ARM phones and tablets (arm64-v8a and armeabi-v7a) with Android 7.0 or newer. Copy `app-release.apk` to the phone, open it, and allow "install unknown apps" when asked. The first time you tap Listen, allow the microphone. Release builds are signed with the key named by `TAMILVOICE_KEYSTORE` (see `app/build.gradle.kts`), or with the debug key when that is not set.
+The APK is about 18 MB and runs on ARM phones and tablets with Android 7.0 or newer (tested on a Moto G85 for install). The first time it opens, it downloads the listening model (137 MB, once; Wi-Fi is best) and resumes if the connection drops.
+
+If the phone has no Google Tamil voice, the app shows **Install Tamil voice**: choose Tamil (India) and download it, then come back to the app.
+
+If the installer closes right after "Install anyway", try opening the APK from a different app; on a Moto G85 it installed when opened from WhatsApp but not from Files by Google.
+
+Release builds are signed with the key named by `TAMILVOICE_KEYSTORE` (see `app/build.gradle.kts`), or with the debug key when that is not set. An update must be signed with the same key as the installed app.
 
 ## Build
 
-Needs JDK 17+, the Android SDK (platform 35, build-tools 35), curl and python3.
+Needs JDK 17+, the Android SDK (platform 35, build-tools 35) and curl.
 
 ```bash
 cd android-tamil
-tools/fetch-models.sh             # sherpa-onnx AAR -> app/libs, espeak-ng data -> app/src/main/assets
+tools/fetch-models.sh             # sherpa-onnx AAR -> app/libs
 echo "sdk.dir=$ANDROID_HOME" > local.properties
 ./gradlew assembleRelease         # -> app/build/outputs/apk/release/app-release.apk
 ```
 
-The AAR and espeak data are not in git; `fetch-models.sh` downloads them. The two models are downloaded by the app from Hugging Face on first launch, which keeps the APK small. Add `-PwithX86` to the build to include x86_64, for a PC emulator.
+Add `-PwithX86` to include x86_64, for a PC emulator.
 
 ## How it works
 
-`MainActivity.kt` is the app; `ModelDownloader.kt` fetches the models:
-
-- **First launch**: downloads the speech model and the Piper voice, resuming if the connection drops. sherpa-onnx needs some settings inside a Piper model, and ONNX files are protobuf, so these are appended to the end of the file (protobuf merges appended fields). `tokens.txt` is written from the voice's `.onnx.json`.
-
-- **Speak**: `OfflineTts` (VITS/Piper) turns text into 22 kHz audio at 0.9× speed, played with `AudioTrack`. Piper needs espeak-ng to turn Tamil letters into sounds; `espeak-ng-data` (Tamil dictionary only) is copied from the APK to app storage on first launch.
-- **Listen**: `AudioRecord` captures 16 kHz mono (up to 30 s). On Stop, `OfflineRecognizer` (NeMo CTC) decodes the whole clip.
+- `MainActivity.kt`: the screen. **Speak** uses Android `TextToSpeech` with the Google engine and the `ta-IN` locale, best-quality voice first, at 0.9× speed. **Listen** records 16 kHz mono with `AudioRecord` (up to 30 s); on Stop, sherpa-onnx `OfflineRecognizer` (NeMo CTC) decodes the clip.
+- `ModelDownloader.kt`: downloads the listening model from Hugging Face on first launch, resuming with HTTP Range requests.

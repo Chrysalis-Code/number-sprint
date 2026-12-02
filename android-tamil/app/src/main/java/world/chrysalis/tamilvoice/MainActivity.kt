@@ -2,18 +2,21 @@ package world.chrysalis.tamilvoice
 
 import android.Manifest
 import android.app.Activity
+import android.content.ActivityNotFoundException
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
-import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioRecord
-import android.media.AudioTrack
 import android.media.MediaRecorder
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
+import android.speech.tts.Voice
 import android.view.Gravity
 import android.view.View
 import android.widget.Button
@@ -26,26 +29,27 @@ import com.k2fsa.sherpa.onnx.OfflineModelConfig
 import com.k2fsa.sherpa.onnx.OfflineNemoEncDecCtcModelConfig
 import com.k2fsa.sherpa.onnx.OfflineRecognizer
 import com.k2fsa.sherpa.onnx.OfflineRecognizerConfig
-import com.k2fsa.sherpa.onnx.OfflineTts
-import com.k2fsa.sherpa.onnx.OfflineTtsConfig
-import com.k2fsa.sherpa.onnx.OfflineTtsModelConfig
-import com.k2fsa.sherpa.onnx.OfflineTtsVitsModelConfig
 import java.io.File
-import java.io.FileOutputStream
+import java.util.Locale
 import kotlin.concurrent.thread
 
 /**
- * Offline Tamil speech with sherpa-onnx.
- *  - Speak:  Tamil text -> voice (Piper ta_IN HemaLatha, VITS)
- *  - Listen: microphone -> Tamil text (AI4Bharat IndicConformer, NeMo CTC)
- * Everything runs on the device; no internet is needed.
+ * Tamil speak and listen.
+ *  - Speak:  the phone's Google Tamil voice (Android TextToSpeech, works offline once installed)
+ *  - Listen: sherpa-onnx with AI4Bharat IndicConformer Tamil (NeMo CTC), fully offline
  */
 class MainActivity : Activity() {
 
     private val ui = Handler(Looper.getMainLooper())
+    private val tamil = Locale("ta", "IN")
+    private val googleTts = "com.google.android.tts"
 
-    private var tts: OfflineTts? = null
     private var asr: OfflineRecognizer? = null
+    private var tts: TextToSpeech? = null
+    @Volatile private var ttsReady = false
+    private var voiceMissing = false
+    private var voices: List<Voice> = emptyList()
+    private var voiceIndex = 0
 
     private lateinit var status: TextView
     private lateinit var input: EditText
@@ -53,35 +57,142 @@ class MainActivity : Activity() {
     private lateinit var speakBtn: Button
     private lateinit var listenBtn: Button
     private lateinit var retryBtn: Button
+    private lateinit var voiceBtn: Button
+    private lateinit var installVoiceBtn: Button
 
     @Volatile private var recording = false
-    @Volatile private var track: AudioTrack? = null
+    @Volatile private var asrReady = false
+
+    private val models by lazy { ModelDownloader(File(filesDir, "models")) }
+    private val prefs by lazy { getSharedPreferences("settings", MODE_PRIVATE) }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         buildUi()
-        prepare()
+        startTts()
+        prepareAsr()
     }
 
-    private val models by lazy { ModelDownloader(File(filesDir, "models")) }
+    override fun onResume() {
+        super.onResume()
+        // Coming back from installing the Tamil voice: check again.
+        if (voiceMissing) { voiceMissing = false; tts?.shutdown(); tts = null; startTts() }
+    }
 
-    /** Downloads the models the first time (about 200 MB), then loads them. */
-    private fun prepare() {
+    // ---------- Speak: Google Tamil voice ----------
+
+    private fun startTts() {
+        // Prefer Google's engine (it has the natural Tamil voices); fall back to the phone's default.
+        val engine = if (isInstalled(googleTts)) googleTts else null
+        var created: TextToSpeech? = null
+        created = TextToSpeech(this, { st -> ui.post { if (tts === created) onTtsInit(st) } }, engine)
+        tts = created
+    }
+
+    private fun isInstalled(pkg: String) =
+        try { packageManager.getPackageInfo(pkg, 0); true } catch (e: PackageManager.NameNotFoundException) { false }
+
+    private fun onTtsInit(st: Int) {
+        val t = tts ?: return
+        if (st != TextToSpeech.SUCCESS) { showVoiceMissing(); return }
+        val r = t.setLanguage(tamil)
+        if (r == TextToSpeech.LANG_MISSING_DATA || r == TextToSpeech.LANG_NOT_SUPPORTED) { showVoiceMissing(); return }
+
+        // All Tamil voices, best quality first; offline voices first when quality is equal.
+        voices = (t.voices ?: emptySet())
+            .filter { it.locale.language == "ta" && !it.features.contains(TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED) }
+            .sortedWith(compareByDescending<Voice> { it.quality }.thenBy { it.isNetworkConnectionRequired }.thenBy { it.name })
+        val saved = prefs.getString("voice", null)
+        voiceIndex = voices.indexOfFirst { it.name == saved }.takeIf { it >= 0 } ?: 0
+        applyVoice()
+        t.setSpeechRate(0.9f)
+        t.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+            override fun onStart(id: String?) {}
+            override fun onDone(id: String?) { ui.post { if (!recording && asrReady) status.text = "தயார்! (Ready)" } }
+            @Deprecated("Deprecated in Java")
+            override fun onError(id: String?) { ui.post { status.text = "குரல் பிழை (Voice error)" } }
+            override fun onError(id: String?, code: Int) {
+                ui.post {
+                    status.text = if (code == TextToSpeech.ERROR_NETWORK || code == TextToSpeech.ERROR_NETWORK_TIMEOUT)
+                        "இந்தக் குரலுக்கு இணையம் தேவை. வேறு குரலைத் தேர்ந்தெடுங்கள். (This voice needs internet; tap Voice to pick another.)"
+                    else "குரல் பிழை $code (Voice error)"
+                }
+            }
+        })
+        ttsReady = true
+        installVoiceBtn.visibility = View.GONE
+        voiceBtn.visibility = if (voices.size > 1) View.VISIBLE else View.GONE
+        updateButtons()
+    }
+
+    private fun applyVoice() {
+        val v = voices.getOrNull(voiceIndex) ?: return
+        tts?.voice = v
+        prefs.edit().putString("voice", v.name).apply()
+        val kind = if (v.isNetworkConnectionRequired) "online" else "offline"
+        voiceBtn.text = "🗣  குரல் ${voiceIndex + 1} / ${voices.size}  (Voice, $kind)"
+    }
+
+    private fun showVoiceMissing() {
+        ttsReady = false
+        voiceMissing = true
+        installVoiceBtn.visibility = View.VISIBLE
+        voiceBtn.visibility = View.GONE
+        status.text = "தமிழ் குரல் நிறுவப்படவில்லை. கீழே உள்ள பொத்தானை அழுத்துங்கள்.\n" +
+            "(The Google Tamil voice is not installed. Tap the orange button, choose Tamil and download it.)"
+        updateButtons()
+    }
+
+    private fun openVoiceInstall() {
+        val tries = listOf(
+            Intent(TextToSpeech.Engine.ACTION_INSTALL_TTS_DATA).setPackage(googleTts),
+            Intent("com.android.settings.TTS_SETTINGS"),
+            Intent(android.provider.Settings.ACTION_SETTINGS),
+        )
+        for (i in tries) {
+            try { startActivity(i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)); return } catch (_: ActivityNotFoundException) {}
+        }
+    }
+
+    private fun speak(text: String) {
+        val t = tts ?: return
+        if (!ttsReady || text.isBlank()) return
+        status.text = "பேசுகிறேன்… (Speaking…)"
+        t.speak(text, TextToSpeech.QUEUE_FLUSH, null, "say")
+    }
+
+    // ---------- Listen: sherpa-onnx ----------
+
+    /** Downloads the speech model the first time (137 MB), then loads it. */
+    private fun prepareAsr() {
         retryBtn.visibility = View.GONE
-        setBusy(true, "மாதிரிகள் ஏற்றப்படுகின்றன… (Loading models…)")
-        thread(name = "load-models") {
+        asrReady = false
+        updateButtons()
+        status.text = "ஏற்றப்படுகிறது… (Loading…)"
+        thread(name = "load-asr") {
             try {
+                runCatching { models.removeOldVoice() }
                 if (!models.isReady()) {
                     models.download { pct ->
                         ui.post {
-                            status.text = "முதல் முறை மட்டும்: தமிழ் குரல் பதிவிறக்கம் $pct% " +
-                                "(First time only: downloading the Tamil voice, about 200 MB. Wi-Fi is best.)"
+                            status.text = "முதல் முறை மட்டும்: கேட்கும் மாதிரி பதிவிறக்கம் $pct%\n" +
+                                "(First time only: downloading the listening model, 137 MB. Wi-Fi is best.)"
                         }
                     }
-                    ui.post { status.text = "மாதிரிகள் ஏற்றப்படுகின்றன… (Loading models…)" }
                 }
-                loadModels()
-                ui.post { setBusy(false, "தயார்! (Ready)") }
+                asr = OfflineRecognizer(
+                    config = OfflineRecognizerConfig(
+                        featConfig = FeatureConfig(sampleRate = 16000, featureDim = 80),
+                        modelConfig = OfflineModelConfig(
+                            nemo = OfflineNemoEncDecCtcModelConfig(model = models.asrModel.absolutePath),
+                            tokens = models.asrTokens.absolutePath,
+                            numThreads = 2,
+                            provider = "cpu",
+                        ),
+                    ),
+                )
+                asrReady = true
+                ui.post { updateButtons(); if (ttsReady) status.text = "தயார்! (Ready)" }
             } catch (t: Throwable) {
                 ui.post {
                     status.text = "பதிவிறக்கம் நின்றது. இணையத்தைச் சரிபார்த்து மீண்டும் முயலுங்கள்.\n" +
@@ -92,17 +203,97 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun startListening() {
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 1)
+            return
+        }
+        val recognizer = asr ?: return
+        tts?.stop()
+        val sampleRate = 16000
+        val minBuf = AudioRecord.getMinBufferSize(sampleRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+        val rec = try {
+            AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, sampleRate,
+                AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, maxOf(minBuf, sampleRate))
+        } catch (e: SecurityException) {
+            status.text = "Microphone permission needed"; return
+        }
+        if (rec.state != AudioRecord.STATE_INITIALIZED) {
+            status.text = "Could not open the microphone"; rec.release(); return
+        }
+
+        recording = true
+        listenBtn.text = "⏹  நிறுத்து  (Stop)"
+        listenBtn.background = rounded(Color.parseColor("#C62828"))
+        speakBtn.isEnabled = false
+        status.text = "கேட்கிறேன்… பேசுங்கள், முடிந்ததும் நிறுத்து அழுத்துங்கள் (Listening… tap Stop when done)"
+        heard.text = ""
+
+        thread(name = "asr") {
+            val maxSamples = sampleRate * 30 // at most 30 seconds
+            val all = FloatArray(maxSamples)
+            var n = 0
+            val buf = ShortArray(sampleRate / 10)
+            rec.startRecording()
+            while (recording && n < maxSamples) {
+                val r = rec.read(buf, 0, buf.size)
+                for (i in 0 until r) { if (n < maxSamples) all[n++] = buf[i] / 32768f }
+            }
+            rec.stop(); rec.release()
+            recording = false
+            ui.post {
+                listenBtn.text = "🎤  கேள்  (Listen)"
+                listenBtn.background = rounded(Color.parseColor("#1565C0"))
+                status.text = "புரிந்துகொள்கிறேன்… (Recognising…)"
+                listenBtn.isEnabled = false
+            }
+            val text = try {
+                if (n < sampleRate / 4) "" else {
+                    val stream = recognizer.createStream()
+                    // a little silence at the end helps the last word
+                    stream.acceptWaveform(all.copyOf(n) + FloatArray(sampleRate / 2), sampleRate)
+                    recognizer.decode(stream)
+                    val res = recognizer.getResult(stream).text.trim()
+                    stream.release()
+                    res
+                }
+            } catch (t: Throwable) {
+                "Error: ${t.message}"
+            }
+            ui.post {
+                heard.text = text
+                updateButtons()
+                status.text = if (text.isEmpty()) "எதுவும் கேட்கவில்லை. மீண்டும் முயலுங்கள். (Didn't hear anything)" else "தயார்! (Ready)"
+            }
+        }
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) startListening()
+        else status.text = "மைக் அனுமதி தேவை (Microphone permission is needed to listen)"
+    }
+
     // ---------- UI ----------
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+    private fun rounded(color: Int) = GradientDrawable().apply { cornerRadius = dp(18).toFloat(); setColor(color) }
 
     private fun roundButton(text: String, color: Int) = Button(this).apply {
         this.text = text
         textSize = 22f
         setTextColor(Color.WHITE)
         isAllCaps = false
-        background = GradientDrawable().apply { cornerRadius = dp(18).toFloat(); setColor(color) }
+        background = rounded(color)
         setPadding(dp(16), dp(18), dp(16), dp(18))
+    }
+
+    private fun updateButtons() {
+        speakBtn.isEnabled = ttsReady && !recording
+        listenBtn.isEnabled = asrReady
+        speakBtn.alpha = if (speakBtn.isEnabled) 1f else 0.5f
+        listenBtn.alpha = if (listenBtn.isEnabled) 1f else 0.5f
     }
 
     private fun buildUi() {
@@ -126,8 +317,13 @@ class MainActivity : Activity() {
         col.addView(status)
         retryBtn = roundButton("↻  மீண்டும் முயல்  (Try again)", Color.parseColor("#EF6C00"))
         retryBtn.visibility = View.GONE
-        retryBtn.setOnClickListener { prepare() }
+        retryBtn.setOnClickListener { prepareAsr() }
         col.addView(retryBtn)
+        installVoiceBtn = roundButton("⬇  தமிழ் குரலை நிறுவு  (Install Tamil voice)", Color.parseColor("#EF6C00"))
+        installVoiceBtn.textSize = 18f
+        installVoiceBtn.visibility = View.GONE
+        installVoiceBtn.setOnClickListener { openVoiceInstall() }
+        col.addView(installVoiceBtn)
         gap(20)
 
         // Speak
@@ -147,6 +343,18 @@ class MainActivity : Activity() {
         speakBtn = roundButton("🔊  பேசு  (Speak)", Color.parseColor("#2E7D32"))
         speakBtn.setOnClickListener { speak(input.text.toString()) }
         col.addView(speakBtn)
+        gap(8)
+        voiceBtn = roundButton("🗣  குரல்  (Voice)", Color.parseColor("#5D4037"))
+        voiceBtn.textSize = 16f
+        voiceBtn.visibility = View.GONE
+        voiceBtn.setOnClickListener {
+            if (voices.isNotEmpty()) {
+                voiceIndex = (voiceIndex + 1) % voices.size
+                applyVoice()
+                speak("வணக்கம்! இது என் குரல்.")
+            }
+        }
+        col.addView(voiceBtn)
         gap(28)
 
         // Listen
@@ -173,204 +381,12 @@ class MainActivity : Activity() {
         col.addView(repeatBtn)
 
         setContentView(ScrollView(this).apply { addView(col); isFillViewport = true })
-    }
-
-    private fun setBusy(busy: Boolean, msg: String) {
-        status.text = msg
-        speakBtn.isEnabled = !busy
-        listenBtn.isEnabled = !busy
-        speakBtn.alpha = if (busy) 0.5f else 1f
-        listenBtn.alpha = if (busy) 0.5f else 1f
-    }
-
-    // ---------- Models ----------
-
-    private fun loadModels() {
-        // espeak-ng (used by the Piper voice to turn Tamil letters into sounds)
-        // must be a real folder, so copy it out of the APK once.
-        val espeakDir = copyAssetDir("tts/espeak-ng-data")
-
-        tts = OfflineTts(
-            config = OfflineTtsConfig(
-                model = OfflineTtsModelConfig(
-                    vits = OfflineTtsVitsModelConfig(
-                        model = models.ttsModel.absolutePath,
-                        tokens = models.ttsTokens.absolutePath,
-                        dataDir = espeakDir.absolutePath,
-                    ),
-                    numThreads = 2,
-                    provider = "cpu",
-                ),
-            ),
-        )
-
-        asr = OfflineRecognizer(
-            config = OfflineRecognizerConfig(
-                featConfig = FeatureConfig(sampleRate = 16000, featureDim = 80),
-                modelConfig = OfflineModelConfig(
-                    nemo = OfflineNemoEncDecCtcModelConfig(model = models.asrModel.absolutePath),
-                    tokens = models.asrTokens.absolutePath,
-                    numThreads = 2,
-                    provider = "cpu",
-                ),
-            ),
-        )
-    }
-
-    /** Copies assets/<path> to filesDir/<path> (once per app version) and returns that folder. */
-    private fun copyAssetDir(path: String): File {
-        val dest = File(filesDir, path)
-        val marker = File(dest, ".copied-v1")
-        if (marker.exists()) return dest
-        fun copy(p: String) {
-            val children = assets.list(p) ?: emptyArray()
-            if (children.isEmpty()) {
-                val out = File(filesDir, p)
-                out.parentFile?.mkdirs()
-                assets.open(p).use { i -> FileOutputStream(out).use { o -> i.copyTo(o) } }
-            } else {
-                File(filesDir, p).mkdirs()
-                children.forEach { copy("$p/$it") }
-            }
-        }
-        copy(path)
-        marker.writeText("ok")
-        return dest
-    }
-
-    // ---------- Speak (TTS) ----------
-
-    private fun speak(text: String) {
-        val engine = tts ?: return
-        if (text.isBlank()) return
-        stopPlayback()
-        speakBtn.isEnabled = false
-        status.text = "பேசுகிறேன்… (Speaking…)"
-        thread(name = "tts") {
-            try {
-                // speed < 1 = a little slower and clearer
-                val audio = engine.generate(text = text, sid = 0, speed = 0.9f)
-                play(audio.samples, audio.sampleRate)
-            } catch (t: Throwable) {
-                ui.post { status.text = "Speak error: ${t.message}" }
-            } finally {
-                ui.post { speakBtn.isEnabled = true; if (!recording) status.text = "தயார்! (Ready)" }
-            }
-        }
-    }
-
-    private fun play(samples: FloatArray, sampleRate: Int) {
-        if (samples.isEmpty()) return
-        val t = AudioTrack.Builder()
-            .setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build()
-            )
-            .setAudioFormat(
-                AudioFormat.Builder()
-                    .setEncoding(AudioFormat.ENCODING_PCM_FLOAT)
-                    .setSampleRate(sampleRate)
-                    .setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build()
-            )
-            .setBufferSizeInBytes(samples.size * 4)
-            .setTransferMode(AudioTrack.MODE_STATIC)
-            .build()
-        track = t
-        t.write(samples, 0, samples.size, AudioTrack.WRITE_BLOCKING)
-        t.play()
-        val ms = samples.size * 1000L / sampleRate
-        Thread.sleep(ms + 150)
-        if (track === t) stopPlayback()
-    }
-
-    private fun stopPlayback() {
-        track?.let { runCatching { it.stop() }; it.release() }
-        track = null
-    }
-
-    // ---------- Listen (ASR) ----------
-
-    private fun startListening() {
-        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 1)
-            return
-        }
-        val recognizer = asr ?: return
-        stopPlayback()
-        val sampleRate = 16000
-        val minBuf = AudioRecord.getMinBufferSize(
-            sampleRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
-        )
-        val rec = try {
-            AudioRecord(
-                MediaRecorder.AudioSource.VOICE_RECOGNITION, sampleRate,
-                AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, maxOf(minBuf, sampleRate)
-            )
-        } catch (e: SecurityException) {
-            status.text = "Microphone permission needed"; return
-        }
-        if (rec.state != AudioRecord.STATE_INITIALIZED) {
-            status.text = "Could not open the microphone"; rec.release(); return
-        }
-
-        recording = true
-        listenBtn.text = "⏹  நிறுத்து  (Stop)"
-        listenBtn.background = GradientDrawable().apply { cornerRadius = dp(18).toFloat(); setColor(Color.parseColor("#C62828")) }
-        speakBtn.isEnabled = false
-        status.text = "கேட்கிறேன்… பேசுங்கள், முடிந்ததும் நிறுத்து அழுத்துங்கள் (Listening… tap Stop when done)"
-        heard.text = ""
-
-        thread(name = "asr") {
-            val maxSamples = sampleRate * 30 // at most 30 seconds
-            val all = FloatArray(maxSamples)
-            var n = 0
-            val buf = ShortArray(sampleRate / 10)
-            rec.startRecording()
-            while (recording && n < maxSamples) {
-                val r = rec.read(buf, 0, buf.size)
-                for (i in 0 until r) { if (n < maxSamples) all[n++] = buf[i] / 32768f }
-            }
-            rec.stop(); rec.release()
-            recording = false
-            ui.post {
-                listenBtn.text = "🎤  கேள்  (Listen)"
-                listenBtn.background = GradientDrawable().apply { cornerRadius = dp(18).toFloat(); setColor(Color.parseColor("#1565C0")) }
-                status.text = "புரிந்துகொள்கிறேன்… (Recognising…)"
-                listenBtn.isEnabled = false
-            }
-            val text = try {
-                if (n < sampleRate / 4) "" else {
-                    val stream = recognizer.createStream()
-                    // a little silence at the end helps the last word
-                    stream.acceptWaveform(all.copyOf(n) + FloatArray(sampleRate / 2), sampleRate)
-                    recognizer.decode(stream)
-                    val res = recognizer.getResult(stream).text.trim()
-                    stream.release()
-                    res
-                }
-            } catch (t: Throwable) {
-                "Error: ${t.message}"
-            }
-            ui.post {
-                heard.text = text
-                listenBtn.isEnabled = true
-                speakBtn.isEnabled = true
-                status.text = if (text.isEmpty()) "எதுவும் கேட்கவில்லை. மீண்டும் முயலுங்கள். (Didn't hear anything)" else "தயார்! (Ready)"
-            }
-        }
-    }
-
-    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
-        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) startListening()
-        else status.text = "மைக் அனுமதி தேவை (Microphone permission is needed to listen)"
+        updateButtons()
     }
 
     override fun onDestroy() {
         recording = false
-        stopPlayback()
-        tts?.release()
+        tts?.shutdown()
         asr?.release()
         super.onDestroy()
     }
