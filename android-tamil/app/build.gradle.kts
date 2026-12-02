@@ -11,8 +11,8 @@ android {
         applicationId = "world.chrysalis.tamilvoice"
         minSdk = 24
         targetSdk = 35
-        versionCode = 3
-        versionName = "1.2"
+        versionCode = 4
+        versionName = "1.3"
         // Phones and tablets (ARM).
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")
@@ -51,6 +51,5 @@ android {
     packaging { jniLibs { useLegacyPackaging = true } }
 }
 
-dependencies {
-    implementation(files("libs/sherpa-onnx-1.12.21.aar"))
-}
+// sherpa-onnx: the native libraries are built from source by tools/build-sherpa-android.sh into
+// src/main/jniLibs, and its Kotlin API (same version) is in src/main/java/com/k2fsa/sherpa/onnx.

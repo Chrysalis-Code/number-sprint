@@ -1,6 +1,7 @@
 .gradle/
 build/
 local.properties
-app/libs/*.aar
+app/libs/
+app/src/main/jniLibs/
 app/src/main/assets/
 *.apk

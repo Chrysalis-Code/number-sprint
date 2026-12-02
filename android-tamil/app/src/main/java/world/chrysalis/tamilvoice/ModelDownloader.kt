@@ -1,5 +1,6 @@
 package world.chrysalis.tamilvoice
 
+import android.content.res.AssetManager
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
@@ -7,36 +8,55 @@ import java.net.HttpURLConnection
 import java.net.URL
 
 /**
- * Downloads the Tamil listening model into app storage on first launch, so the APK stays small:
- * AI4Bharat IndicConformer Tamil, sherpa-onnx NeMo CTC int8 export (137 MB).
- * Downloads resume where they stopped if the connection drops.
+ * Gets the Tamil models into app storage on first launch, so the APK stays small.
+ *
+ * Downloaded (resumes where it stopped if the connection drops):
+ *  - Listen: AI4Bharat IndicConformer Tamil, sherpa-onnx NeMo CTC int8 export (137 MB)
+ *  - Speak:  Pocket TTS Tamil (Kyutai Pocket TTS, Tamil int4 ONNX by Prasad Vittaldev), 4 graphs (90 MB)
+ *
+ * Shipped inside the APK (assets/pocket) and copied out once:
+ *  - mimi_encoder_bos.onnx: the voice encoder with the Tamil model's BOS vector added in front of its
+ *    output (the bundle sets insert_bos_before_voice; sherpa-onnx feeds the encoder output straight in)
+ *  - vocab.json, token_scores.json: the SentencePiece tokenizer in sherpa-onnx's format
+ *  - geetha.wav: the reference voice
  */
-class ModelDownloader(private val root: File) {
+class ModelDownloader(private val root: File, private val assets: AssetManager) {
 
     private class Item(val url: String, val path: String, val approxBytes: Long)
 
     private val hf = "https://huggingface.co"
+    private val asr = "$hf/csndhanasekar/sherpa-onnx-indicconformer-ta-int8/resolve/main"
+    private val pocket = "$hf/prasadvittaldev/pocket-tts-tamil-onnx-int4/resolve/main"
     private val items = listOf(
-        Item("$hf/csndhanasekar/sherpa-onnx-indicconformer-ta-int8/resolve/main/model.int8.onnx", "asr/model.int8.onnx", 137_563_718),
-        Item("$hf/csndhanasekar/sherpa-onnx-indicconformer-ta-int8/resolve/main/tokens.txt", "asr/tokens.txt", 3_299),
+        Item("$asr/model.int8.onnx", "asr/model.int8.onnx", 137_563_718),
+        Item("$asr/tokens.txt", "asr/tokens.txt", 3_299),
+        Item("$pocket/flow_lm_main_int4.onnx", "pocket/flow_lm_main_int4.onnx", 40_802_614),
+        Item("$pocket/flow_lm_flow_int8.onnx", "pocket/flow_lm_flow_int8.onnx", 9_962_530),
+        Item("$pocket/mimi_decoder_int8.onnx", "pocket/mimi_decoder_int8.onnx", 22_684_077),
+        Item("$pocket/text_conditioner.onnx", "pocket/text_conditioner.onnx", 16_388_344),
     )
+    private val bundled = listOf("mimi_encoder_bos.onnx", "vocab.json", "token_scores.json", "geetha.wav")
     private val totalBytes = items.sumOf { it.approxBytes }
 
     val asrModel get() = File(root, "asr/model.int8.onnx")
     val asrTokens get() = File(root, "asr/tokens.txt")
-    private val readyMarker get() = File(root, "models-ready-v1")
+    fun pocket(name: String) = File(root, "pocket/$name")
+    private val readyMarker get() = File(root, "models-ready-v2")
 
-    /** Version 1.1 also downloaded a Piper voice (63 MB); it is no longer used. */
-    fun removeOldVoice() {
+    /** Earlier versions kept a Piper voice (63 MB) and its espeak data; they are no longer used. */
+    fun removeOldFiles() {
         File(root, "tts").deleteRecursively()
         File(root, "dl").deleteRecursively()
-        File(root.parentFile, "tts").deleteRecursively() // espeak-ng-data copied out of the APK
+        File(root.parentFile, "tts").deleteRecursively()
+        File(root, "models-ready-v1").delete()
     }
 
-    fun isReady() = readyMarker.exists() && asrModel.exists() && asrTokens.exists()
+    fun isReady() = readyMarker.exists() && items.all { File(root, it.path).exists() } &&
+        bundled.all { pocket(it).exists() }
 
     /** Blocking. [progress] gets 0..100. Throws IOException on network errors (call again to resume). */
     fun download(progress: (Int) -> Unit) {
+        copyBundled()
         var done = 0L
         for (item in items) {
             val out = File(root, item.path)
@@ -52,6 +72,17 @@ class ModelDownloader(private val root: File) {
         }
         readyMarker.writeText("ok")
         progress(100)
+    }
+
+    private fun copyBundled() {
+        for (name in bundled) {
+            val out = pocket(name)
+            val ok = File(out.path + ".ok")
+            if (ok.exists() && out.exists()) continue
+            out.parentFile?.mkdirs()
+            assets.open("pocket/$name").use { i -> FileOutputStream(out).use { o -> i.copyTo(o) } }
+            ok.writeText("ok")
+        }
     }
 
     private fun fetch(url: String, part: File, onBytes: (Long) -> Unit) {
@@ -92,5 +123,4 @@ class ModelDownloader(private val root: File) {
             }
         }
     }
-
 }
