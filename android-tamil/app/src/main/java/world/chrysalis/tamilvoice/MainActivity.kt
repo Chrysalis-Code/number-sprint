@@ -11,6 +11,7 @@ import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -34,6 +35,8 @@ import com.k2fsa.sherpa.onnx.OfflineTtsPocketModelConfig
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 
 /**
@@ -62,6 +65,7 @@ class MainActivity : Activity() {
     @Volatile private var recording = false
     @Volatile private var speaking = false
     @Volatile private var stopSpeaking = false
+    @Volatile private var session = 0
     @Volatile private var track: AudioTrack? = null
 
     private val models by lazy { ModelDownloader(File(filesDir, "models"), assets) }
@@ -180,10 +184,39 @@ class MainActivity : Activity() {
 
         speaking = true
         stopSpeaking = false
+        val mySession = ++session
         speakBtn.text = "⏹  நிறுத்து  (Stop)"
-        status.text = "பேசுகிறேன்… (Speaking…)"
+        status.text = "தயாராகிறது… (Preparing…)"
+        val rate = engine.sampleRate()
+        // Sentences are made on one thread and played on another, so the next sentence is
+        // made while the current one plays. END marks the last chunk.
+        val queue = LinkedBlockingQueue<FloatArray>()
+        val end = FloatArray(0)
+
         thread(name = "tts") {
-            val rate = engine.sampleRate()
+            try {
+                val cfg = GenerationConfig(referenceAudio = voice, referenceSampleRate = voiceRate, numSteps = 5)
+                for (s in sentences) {
+                    if (stopSpeaking || session != mySession) break
+                    // one sentence at a time, also when Speak is tapped again quickly
+                    synchronized(engine) {
+                        engine.generateWithConfigAndCallback(s, cfg) { chunk ->
+                            if (stopSpeaking || session != mySession) 0 else { queue.put(chunk.copyOf()); 1 }
+                        }
+                    }
+                    queue.put(FloatArray(rate / 4)) // a short pause between sentences
+                }
+            } catch (e: Throwable) {
+                ui.post { status.text = "குரல் பிழை (Voice error): ${e.message}" }
+            } finally {
+                queue.put(end)
+            }
+        }
+
+        thread(name = "player") {
+            // A small buffer: a streaming AudioTrack only starts once its buffer has filled.
+            val minBuf = AudioTrack.getMinBufferSize(rate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_FLOAT)
+            val bufBytes = maxOf(minBuf, rate * 4 / 5) // at least 0.2 s
             val t = AudioTrack.Builder()
                 .setAudioAttributes(AudioAttributes.Builder()
                     .setUsage(AudioAttributes.USAGE_MEDIA)
@@ -192,39 +225,43 @@ class MainActivity : Activity() {
                     .setEncoding(AudioFormat.ENCODING_PCM_FLOAT)
                     .setSampleRate(rate)
                     .setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build())
-                // 60 s of room: writes return at once, so the next sentence is made while this one plays
-                .setBufferSizeInBytes(rate * 4 * 60)
+                .setBufferSizeInBytes(bufBytes)
                 .setTransferMode(AudioTrack.MODE_STREAM)
                 .build()
+            if (Build.VERSION.SDK_INT >= 31) runCatching { t.setStartThresholdInFrames(rate / 20) }
             track = t
-            t.play()
             var written = 0L
+            var started = false
             try {
-                val cfg = GenerationConfig(referenceAudio = voice, referenceSampleRate = voiceRate, numSteps = 5)
-                for (s in sentences) {
-                    if (stopSpeaking) break
-                    // Audio is played as it is made, so long text starts speaking quickly.
-                    engine.generateWithConfigAndCallback(s, cfg) { chunk ->
-                        if (stopSpeaking) 0 else {
-                            t.write(chunk, 0, chunk.size, AudioTrack.WRITE_BLOCKING)
-                            written += chunk.size
-                            1
-                        }
+                t.play()
+                while (!stopSpeaking) {
+                    val chunk = queue.poll(200, TimeUnit.MILLISECONDS) ?: continue
+                    if (chunk === end) break
+                    if (!started) { started = true; ui.post { status.text = "பேசுகிறேன்… (Speaking…)" } }
+                    var off = 0
+                    while (off < chunk.size && !stopSpeaking) {
+                        val n = t.write(chunk, off, chunk.size - off, AudioTrack.WRITE_BLOCKING)
+                        if (n <= 0) break
+                        off += n
                     }
-                    if (!stopSpeaking) {
-                        val gap = FloatArray(rate / 4) // a short pause between sentences
-                        t.write(gap, 0, gap.size, AudioTrack.WRITE_BLOCKING); written += gap.size
+                    written += off
+                }
+                if (!stopSpeaking && written > 0) {
+                    // Silence after the speech fills the buffer, so the end is always played.
+                    val pad = FloatArray(bufBytes / 4)
+                    t.write(pad, 0, pad.size, AudioTrack.WRITE_BLOCKING)
+                    val deadline = System.currentTimeMillis() + written * 1000 / rate + 3000
+                    while (!stopSpeaking && t.playbackHeadPosition < written && System.currentTimeMillis() < deadline) {
+                        Thread.sleep(50)
                     }
                 }
-                // let the last audio play out
-                while (!stopSpeaking && t.playbackHeadPosition < written) Thread.sleep(50)
             } catch (e: Throwable) {
-                ui.post { status.text = "குரல் பிழை (Voice error): ${e.message}" }
+                ui.post { status.text = "ஒலி பிழை (Audio error): ${e.message}" }
             } finally {
-                // pause + flush stops at once; stop() would first play everything already buffered
-                runCatching { t.pause(); t.flush() }
+                runCatching { t.pause(); t.flush() } // stops at once, also when Stop is tapped
                 t.release()
                 track = null
+                stopSpeaking = true // ends the tts thread too, if it is still running
                 speaking = false
                 ui.post {
                     speakBtn.text = "🔊  பேசு  (Speak)"
